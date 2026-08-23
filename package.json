@@ -1,0 +1,17 @@
+{
+  "name": "web-optimization",
+  "version": "1.0.0",
+  "description": "Optimización de imágenes PNG/JPG a WebP y AVIF con sharp",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "optimize": "node images/scripts/imgopt.mjs",
+    "optimize:all": "node images/scripts/imgopt.mjs -r"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "sharp": "^0.35.3"
+  }
+}
