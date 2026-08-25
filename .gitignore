@@ -4,3 +4,15 @@ node_modules/
 *.log
 .env
 .vscode/
+
+# Images
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.avif
+*.svg
+*.ico
+*.bmp
+*.tiff

@@ -6,16 +6,29 @@ import sharp from 'sharp';
 
 const VALID_EXTENSIONS = ['.png', '.jpg', '.jpeg'];
 
-const CONCURRENCY = 4;
+const DEFAULT_QUALITY = 80;
+const AVIF_QUALITY_OFFSET = 5;
+const DEFAULT_EFFORT = { webp: 4, avif: 6 };
+const MAX_EFFORT = { webp: 6, avif: 9 };
+const CHROMA_HIGH_QUALITY_THRESHOLD = 85;
+
+const GRAPHIC_SAMPLE_WIDTH = 128;
+const GRAPHIC_MAX_UNIQUE_COLORS = 2048;
+
+const DEFAULT_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 16;
 
 async function runPool(items, limit, worker) {
+  const results = new Array(items.length);
   let index = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (index < items.length) {
-      await worker(items[index++]);
+      const i = index++;
+      results[i] = await worker(items[i]);
     }
   });
   await Promise.all(runners);
+  return results;
 }
 
 function parseWidths(raw) {
@@ -31,7 +44,7 @@ function parseWidths(raw) {
 function parseArgs(argv) {
   const args = argv.slice(2);
   const opts = {
-    quality: 80,
+    quality: DEFAULT_QUALITY,
     recursive: false,
     formats: ['webp', 'avif'],
     force: false,
@@ -39,6 +52,12 @@ function parseArgs(argv) {
     help: false,
     widths: null,
     skipLarger: false,
+    webpQuality: null,
+    avifQuality: null,
+    effort: null,
+    lossless: false,
+    detect: true,
+    concurrency: DEFAULT_CONCURRENCY,
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -48,7 +67,35 @@ function parseArgs(argv) {
       opts.help = true;
     } else if (arg === '-q' || arg === '--quality') {
       const q = parseInt(args[++i], 10);
-      opts.quality = Number.isNaN(q) ? 80 : Math.min(100, Math.max(1, q));
+      opts.quality = Number.isNaN(q) ? DEFAULT_QUALITY : Math.min(100, Math.max(1, q));
+    } else if (arg === '--webp-quality' || arg === '--avif-quality') {
+      const q = parseInt(args[++i], 10);
+      const parsed = Number.isNaN(q) ? null : Math.min(100, Math.max(1, q));
+      if (parsed == null) {
+        console.warn(`Warning: ${arg} ignored, expected an integer between 1 and 100`);
+      }
+      if (arg === '--webp-quality') {
+        opts.webpQuality = parsed;
+      } else {
+        opts.avifQuality = parsed;
+      }
+    } else if (arg === '--effort') {
+      const e = parseInt(args[++i], 10);
+      opts.effort = Number.isNaN(e) ? null : Math.min(MAX_EFFORT.avif, Math.max(0, e));
+      if (opts.effort == null) {
+        console.warn(`Warning: --effort ignored, expected an integer between 0 and ${MAX_EFFORT.avif}`);
+      }
+    } else if (arg === '--lossless') {
+      opts.lossless = true;
+    } else if (arg === '--no-detect') {
+      opts.detect = false;
+    } else if (arg === '--concurrency') {
+      const c = parseInt(args[++i], 10);
+      opts.concurrency = Number.isNaN(c) ? null : Math.min(MAX_CONCURRENCY, Math.max(1, c));
+      if (opts.concurrency == null) {
+        console.warn(`Warning: --concurrency ignored, expected an integer between 1 and ${MAX_CONCURRENCY}`);
+        opts.concurrency = DEFAULT_CONCURRENCY;
+      }
     } else if (arg === '-w' || arg === '--widths') {
       opts.widths = parseWidths(args[++i]);
       if (opts.widths === null) {
@@ -86,12 +133,24 @@ Examples:
   imgopt.mjs -w 480,768,1200,1920 ./photos   # Responsive variants per width
   imgopt.mjs --webp logo.png              # WebP only
   imgopt.mjs --avif banner.jpg            # AVIF only
+  imgopt.mjs --lossless logo.png          # Lossless encoding
+  imgopt.mjs --no-detect ./photos         # Disable auto graphic detection
 
 Options:
-  -q, --quality <n>    Quality (1-100). Default: 80
-  -w, --widths <list>  Responsive widths, comma separated. Resized copies get a
-                       -<width>w suffix; full size is always generated too.
-                       Widths >= image width are skipped (no upscaling).
+  -q, --quality <n>       Base quality (1-100). Default: 80
+      --webp-quality <n>  WebP-specific quality. Default: same as -q
+      --avif-quality <n>  AVIF-specific quality. Default: -q minus 5
+                          (equal visual quality at a smaller size)
+      --effort <n>        Encoder effort 0-9 (WebP caps at 6). Higher
+                          compresses better but is slower.
+                          Default: WebP 4, AVIF 6
+      --concurrency <n>   Parallel jobs (1-16). Default: 4
+      --lossless          Force lossless output for every file
+      --no-detect         Disable automatic lossless encoding of flat
+                          graphics (few unique colors)
+  -w, --widths <list>     Responsive widths, comma separated. Resized copies get a
+                          -<width>w suffix; full size is always generated too.
+                          Widths >= image width are skipped (no upscaling).
   -r, --recursive      Process subfolders
       --webp           WebP only
       --avif           AVIF only
@@ -162,7 +221,46 @@ function formatPercent(original, optimized) {
   return '0%';
 }
 
-async function optimizeImage(inputPath, format, quality, force, width = null, inputSize = 0, skipLarger = false) {
+function resolveFormatParams(opts, isGraphic) {
+  const lossless = opts.lossless || isGraphic;
+  const webpQuality = opts.webpQuality ?? opts.quality;
+  const avifQuality = opts.avifQuality ?? Math.max(1, opts.quality - AVIF_QUALITY_OFFSET);
+
+  return {
+    webp: {
+      lossless,
+      quality: webpQuality,
+      effort: Math.min(opts.effort ?? DEFAULT_EFFORT.webp, MAX_EFFORT.webp),
+    },
+    avif: {
+      lossless,
+      quality: avifQuality,
+      effort: Math.min(opts.effort ?? DEFAULT_EFFORT.avif, MAX_EFFORT.avif),
+      chromaSubsampling:
+        !lossless && avifQuality >= CHROMA_HIGH_QUALITY_THRESHOLD ? '4:4:4' : '4:2:0',
+    },
+  };
+}
+
+async function detectGraphic(inputPath) {
+  try {
+    const { data, info } = await sharp(inputPath)
+      .resize(GRAPHIC_SAMPLE_WIDTH, GRAPHIC_SAMPLE_WIDTH, { fit: 'inside', withoutEnlargement: true, kernel: sharp.kernel.nearest })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    const colors = new Set();
+    for (let i = 0; i < data.length; i += info.channels) {
+      colors.add(data[i] * 16777216 + data[i + 1] * 65536 + data[i + 2] * 256 + data[i + 3]);
+    }
+    return colors.size <= GRAPHIC_MAX_UNIQUE_COLORS;
+  } catch {
+    return false;
+  }
+}
+
+async function optimizeImage(inputPath, format, params, force, width = null, inputSize = 0, skipLarger = false) {
   const outputPath = getOutputPath(inputPath, format, width);
 
   if (existsSync(outputPath) && !force) {
@@ -175,10 +273,20 @@ async function optimizeImage(inputPath, format, quality, force, width = null, in
     pipeline = pipeline.resize({ width });
   }
 
+  const fmt = params[format];
+
   if (format === 'webp') {
-    pipeline = pipeline.webp({ quality, effort: 4 });
+    pipeline = pipeline.webp(fmt.lossless
+      ? { lossless: true, effort: fmt.effort }
+      : { quality: fmt.quality, effort: fmt.effort });
   } else if (format === 'avif') {
-    pipeline = pipeline.avif({ quality, effort: 4, chromaSubsampling: '4:2:0' });
+    pipeline = pipeline.avif(fmt.lossless
+      ? { lossless: true, effort: fmt.effort }
+      : {
+          quality: fmt.quality,
+          effort: fmt.effort,
+          chromaSubsampling: fmt.chromaSubsampling,
+        });
   }
 
   await pipeline.toFile(outputPath);
@@ -287,11 +395,16 @@ async function main() {
 
   console.log(`Optimizing ${allImages.length} image(s)...\n`);
 
-  const resultsByImage = new Map();
-  const tasks = [];
-
-  for (const imagePath of allImages) {
+  const preps = await runPool(allImages, opts.concurrency, async (imagePath) => {
     const inputSize = statSync(imagePath).size;
+
+    let isGraphic = false;
+    if (opts.detect) {
+      isGraphic = await detectGraphic(imagePath);
+      if (isGraphic) {
+        console.log(`  ${basename(imagePath)} -> graphic detected (<= ${GRAPHIC_MAX_UNIQUE_COLORS} sampled colors), using lossless`);
+      }
+    }
 
     let imageWidth = null;
     if (opts.widths) {
@@ -311,16 +424,27 @@ async function main() {
       : [];
     const variants = [...breakpoints, null];
 
+    return { inputSize, isGraphic, variants };
+  });
+
+  const resultsByImage = new Map();
+  const tasks = [];
+
+  for (let i = 0; i < allImages.length; i++) {
+    const imagePath = allImages[i];
+    const { inputSize, isGraphic, variants } = preps[i];
+    const formatParams = resolveFormatParams(opts, isGraphic);
+
     resultsByImage.set(imagePath, { inputPath: imagePath, inputSize, outputs: {} });
 
     for (const width of variants) {
       for (const format of opts.formats) {
-        tasks.push({ imagePath, width, format });
+        tasks.push({ imagePath, width, format, formatParams });
       }
     }
   }
 
-  await runPool(tasks, CONCURRENCY, async ({ imagePath, width, format }) => {
+  await runPool(tasks, opts.concurrency, async ({ imagePath, width, format, formatParams }) => {
     const entry = resultsByImage.get(imagePath);
     const label = width == null ? 'full' : String(width);
     const tag = width == null ? basename(imagePath) : `${basename(imagePath)} [${label}w]`;
@@ -329,7 +453,7 @@ async function main() {
       const result = await optimizeImage(
         imagePath,
         format,
-        opts.quality,
+        formatParams,
         opts.force,
         width,
         entry.inputSize,

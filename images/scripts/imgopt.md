@@ -31,6 +31,9 @@ npm run optimize -- -w 480,768,1200,1920 ./images/imgs   # variantes responsivas
 npm run optimize -- --webp ./images/imgs                 # solo WebP
 npm run optimize -- --avif ./images/imgs                 # solo AVIF
 npm run optimize -- --force -r ./images/imgs             # regenerar todo
+npm run optimize -- --lossless logo.png                  # sin pérdida (logos/iconos)
+npm run optimize -- --effort 9 --avif ./images/imgs      # máxima compresión AVIF
+npm run optimize -- --no-detect ./images/imgs            # desactivar detección de gráficos
 ```
 
 También puedes invocar `node` directamente con la ruta completa:
@@ -71,7 +74,12 @@ Cada carpeta con imágenes recibe su propia subcarpeta **`optimized/`** junto a 
 
 | Flag | Descripción | Default |
 |---|---|---|
-| `-q, --quality <n>` | Calidad 1-100 | 80 |
+| `-q, --quality <n>` | Calidad base 1-100 | 80 |
+| `--webp-quality <n>` | Calidad específica para WebP | igual que `-q` |
+| `--avif-quality <n>` | Calidad específica para AVIF | `-q` − 5 |
+| `--effort <n>` | Esfuerzo del encoder 0-9 (WebP admite máx. 6); más alto comprime mejor a costa de velocidad | WebP 4 / AVIF 6 |
+| `--lossless` | Codificación sin pérdida para todos los archivos | false |
+| `--no-detect` | Desactivar la detección automática de gráficos | detección activada |
 | `-w, --widths <lista>` | Variantes responsivas (ej. `480,768,1200`) | desactivado |
 | `-r, --recursive` | Procesar subcarpetas | false |
 | `--webp` | Generar solo WebP | ambos formatos |
@@ -79,6 +87,22 @@ Cada carpeta con imágenes recibe su propia subcarpeta **`optimized/`** junto a 
 | `--force` | Sobreescribir existentes | false |
 | `--skip-larger` | Descartar outputs que pesen ≥ al original | false |
 | `-h, --help` | Mostrar ayuda | - |
+
+## Calidad por formato
+
+Las escalas de compresión de AVIF y WebP **no son comparables**: un q80 en AVIF se ve mejor que un q80 en WebP a peso equivalente. Por eso el default aplica un offset automático — con `-q 80`, WebP sale a **80** y AVIF a **75** — para que ambos alcancen una calidad visual parecida con el menor peso posible. Usa `--webp-quality` y/o `--avif-quality` para controlar cada formato por separado.
+
+Sobre `--effort`: subirlo reduce el peso sin tocar la calidad percibida (el default de AVIF es 6; pasar a 9 da mejoras marginales pero tarda bastante más). En WebP libvips admite como máximo 6.
+
+## Detección automática de gráficos (`--no-detect`)
+
+Antes de convertir, el script muestrea cada imagen (a ~128px) y cuenta colores únicos:
+
+- **≤ 2048 colores** → se asume logo, icono o diagrama y se codifica **sin pérdida** automáticamente (aparece en el log como `graphic detected`). Para gráficos planos, lossless suele pesar igual o menos que lossy sin artefactos en bordes.
+- **Más colores** → foto: se usa lossy con la calidad configurada.
+- Con quality ≥ 85 (sin lossless), AVIF usa chroma `4:4:4` para evitar sangrado de color en texto y bordes duros (capturas de UI).
+
+Desactiva todo esto con `--no-detect` o fuerza lossless global con `--lossless`. La detección es una heurística: si un logo muy grande con ruido JPEG no se detecta, usa `--lossless` manualmente.
 
 ## Imágenes responsivas (`-w, --widths`)
 
@@ -110,7 +134,8 @@ Para servirlas en HTML, combina `<picture>` con `srcset` + `sizes` — el navega
 
 ## Notas
 
-- **Calidad recomendada:** 80 para uso general; **85-90 para capturas de UI con texto** — a q60 el texto se ve borroso y a q90 AVIF suele ganarle a WebP; 60 para fotos grandes donde el peso importa más que el detalle.
+- **Calidad recomendada:** 80 para uso general; **85-90 para capturas de UI con texto** — a partir de 85 el script sube automáticamente AVIF a chroma `4:4:4` para preservar texto y bordes duros; 60 para fotos grandes donde el peso importa más que el detalle.
+- **Logos e iconos:** no hace falta nada manual — si tienen pocos colores, la detección automática los codifica sin pérdida ([ver sección](#detección-automática-de-gráficos---no-detect)).
 - **¿Un output pesa más que el original?** Es normal con JPEGs ya muy comprimidos: recodificar a calidad mayor los engorda. Baja `-q` (60 suele bastar) o usa `--skip-larger` para descartarlos automáticamente.
 - Usa `sharp` (libvips): procesamiento nativo rápido, sin comandos externos del sistema.
 - Si usas Next.js no necesitas esto manualmente: el componente `<Image>` ya optimiza automáticamente.
